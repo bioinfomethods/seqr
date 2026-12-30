@@ -23,7 +23,6 @@ from settings import DATABASES
 
 CLICKHOUSE_WRITER_PASSWORD = os.environ.get('CLICKHOUSE_WRITER_PASSWORD', 'clickhouse_test')
 CLICKHOUSE_WRITER_USER = os.environ.get('CLICKHOUSE_WRITER_USER', 'clickhouse')
-CLICKHOUSE_DATABASE = DATABASES.get('clickhouse_write', {}).get('NAME', 'seqr')
 SEQR_DATABASE = DATABASES['default']['NAME']
 UINT16_MAX = 65535
 
@@ -127,11 +126,14 @@ LAYOUT(FLAT(MAX_ARRAY_SIZE $size))
 SNV_INDEL_TARGETS = [('GRCh37', 'SNV_INDEL', int(2e8)), ('GRCh38', 'SNV_INDEL', int(1e9))]
 
 
-def _dict_sql(reference_genome, dataset_type, size, columns):
+def _dict_sql(database, reference_genome, dataset_type, size, columns):
+    # The QUERY source must name the database (see 0025). It comes from the connection at
+    # run time, not settings at import: the test runner renames it (seqr -> test_seqr)
+    # after the migration modules are imported.
     projected = ', '.join(f'least({c}, {UINT16_MAX}) AS {c}' for c in columns)
     query = (
         f'SELECT key, {projected} '
-        f'FROM {CLICKHOUSE_DATABASE}.`{reference_genome}/{dataset_type}/gt_stats`'
+        f'FROM {database}.`{reference_genome}/{dataset_type}/gt_stats`'
     )
     return GT_STATS_DICT.substitute(
         reference_genome=reference_genome,
@@ -140,6 +142,14 @@ def _dict_sql(reference_genome, dataset_type, size, columns):
         query=query,
         size=size,
     )
+
+
+def _run_dict_sql(drop_dict, reference_genome, dataset_type, size, columns):
+    def run(apps, schema_editor):
+        database = schema_editor.connection.settings_dict['NAME']
+        schema_editor.execute(drop_dict)
+        schema_editor.execute(_dict_sql(database, reference_genome, dataset_type, size, columns))
+    return run
 
 
 def _operations():
@@ -178,9 +188,9 @@ def _operations():
             hints={'clickhouse': True},
         ))
         drop_dict = f'DROP DICTIONARY IF EXISTS `{prefix}/gt_stats_dict`'
-        operations.append(migrations.RunSQL(
-            [drop_dict, _dict_sql(reference_genome, dataset_type, size, GT_STATS_DICT_COLUMNS)],
-            [drop_dict, _dict_sql(reference_genome, dataset_type, size, LEGACY_GT_STATS_DICT_COLUMNS)],
+        operations.append(migrations.RunPython(
+            _run_dict_sql(drop_dict, reference_genome, dataset_type, size, GT_STATS_DICT_COLUMNS),
+            _run_dict_sql(drop_dict, reference_genome, dataset_type, size, LEGACY_GT_STATS_DICT_COLUMNS),
             hints={'clickhouse': True},
         ))
     return operations

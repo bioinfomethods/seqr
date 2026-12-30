@@ -15,17 +15,17 @@
 # The `gt_stats` TABLE stays UInt32: it is on disk, exactness is preserved there, and
 # SummingMergeTree merges stay safe. Only the in-memory copy is narrowed.
 import os
+from functools import partial
 from string import Template
 
 from django.db import migrations
 
-from settings import DATABASES
-
 # A QUERY source is NOT resolved against the dictionary's own database the way a TABLE
 # source is, and a DB clause is IGNORED when QUERY is supplied (both verified: the
 # dictionary loads as FAILED with UNKNOWN_TABLE). The table must be qualified inside
-# the query itself.
-CLICKHOUSE_DATABASE = DATABASES.get('clickhouse_write', {}).get('NAME', 'seqr')
+# the query itself, with the database the migration is running against. It must be read
+# at run time from the connection, not from settings at import: the test runner renames
+# the database (seqr -> test_seqr) after the migration modules are imported.
 
 CLICKHOUSE_WRITER_PASSWORD = os.environ.get('CLICKHOUSE_WRITER_PASSWORD', 'clickhouse_test')
 CLICKHOUSE_WRITER_USER = os.environ.get('CLICKHOUSE_WRITER_USER', 'clickhouse')
@@ -75,27 +75,40 @@ DICTIONARIES = [
 ]
 
 
-def _clamped_query(reference_genome, dataset_type, columns):
+def _clamped_query(database, reference_genome, dataset_type, columns):
     # Saturating cast. Note the single quotes around the QUERY in the DDL, so no
     # single quotes may appear here.
     projected = ', '.join(f'least({c}, {UINT16_MAX}) AS {c}' for c in columns)
     return (
         f'SELECT key, {projected} '
-        f'FROM {CLICKHOUSE_DATABASE}.`{reference_genome}/{dataset_type}/gt_stats`'
+        f'FROM {database}.`{reference_genome}/{dataset_type}/gt_stats`'
     )
+
+
+def _dict_sql(database, reference_genome, dataset_type, columns, size):
+    return GT_STATS_DICT.substitute(
+        reference_genome=reference_genome,
+        dataset_type=dataset_type,
+        columns=',\n    '.join(f'{c} UInt16' for c in columns),
+        query=_clamped_query(database, reference_genome, dataset_type, columns),
+        size=size,
+    )
+
+
+def _run_sql(*statements):
+    """A RunPython callable; each statement is SQL, or a function of the database name."""
+    def run(apps, schema_editor):
+        database = schema_editor.connection.settings_dict['NAME']
+        for statement in statements:
+            schema_editor.execute(statement(database) if callable(statement) else statement)
+    return run
 
 
 def _operations():
     operations = []
     for reference_genome, dataset_type, columns, size in DICTIONARIES:
         drop = f'DROP DICTIONARY IF EXISTS `{reference_genome}/{dataset_type}/gt_stats_dict`'
-        forward = GT_STATS_DICT.substitute(
-            reference_genome=reference_genome,
-            dataset_type=dataset_type,
-            columns=',\n    '.join(f'{c} UInt16' for c in columns),
-            query=_clamped_query(reference_genome, dataset_type, columns),
-            size=size,
-        )
+        forward = partial(_dict_sql, reference_genome=reference_genome, dataset_type=dataset_type, columns=columns, size=size)
         backward = LEGACY_GT_STATS_DICT.substitute(
             reference_genome=reference_genome,
             dataset_type=dataset_type,
@@ -105,7 +118,9 @@ def _operations():
         # Drop and create share one operation so that each direction starts from a clean
         # slate. As two operations, reversing would run the legacy CREATE before the DROP
         # and fail because the dictionary already exists.
-        operations.append(migrations.RunSQL([drop, forward], [drop, backward], hints={'clickhouse': True}))
+        operations.append(migrations.RunPython(
+            _run_sql(drop, forward), _run_sql(drop, backward), hints={'clickhouse': True},
+        ))
     return operations
 
 
