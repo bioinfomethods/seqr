@@ -282,11 +282,15 @@ if [[ "$SKIP_REGISTER" == false ]]; then
     # already activated: `uv run` picks the project environment when a pyproject.toml is
     # found in the working directory or any parent, which would silently stop using the
     # environment this activated the moment one is added to the repo.
-    echo "Running: python manage.py register_clickhouse_dataset $PROJECT_GUID $SAMPLE_TYPE $DATASET_TYPE"
+    # --run-id records the run as the samples' data source, so a reloaded family gets new
+    # Sample records with today's loaded date; --family-guids limits that to the run's families.
+    echo "Running: python manage.py register_clickhouse_dataset $PROJECT_GUID $SAMPLE_TYPE $DATASET_TYPE --run-id $RUN_ID --family-guids $FAMILY_GUIDS"
     python manage.py register_clickhouse_dataset \
         "$PROJECT_GUID" \
         "$SAMPLE_TYPE" \
-        "$DATASET_TYPE"
+        "$DATASET_TYPE" \
+        --run-id "$RUN_ID" \
+        --family-guids "$FAMILY_GUIDS"
 
     echo "✓ Dataset registered in seqr"
 else

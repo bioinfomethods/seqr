@@ -1,3 +1,5 @@
+from collections import Counter
+
 from django.core.management.base import BaseCommand, CommandError
 from django.db.models import F
 from django.utils import timezone
@@ -25,6 +27,17 @@ class Command(BaseCommand):
             help='Path to a file mapping sample IDs to individual IDs (two columns, tab-separated)'
         )
         parser.add_argument(
+            '--run-id',
+            help='The pipeline run the data was loaded from. Recorded as each sample\'s data source: a family '
+                 'already registered from a different run gets new Sample records, loaded today, and its old '
+                 'ones are made inactive, so the loaded date shows the latest load. Requires --family-guids.'
+        )
+        parser.add_argument(
+            '--family-guids',
+            help='Comma-separated family GUIDs: register only these families\' samples (the families in the run). '
+                 'Without it, every sample of the project found in ClickHouse is registered.'
+        )
+        parser.add_argument(
             '--skip-notifications',
             action='store_true',
             help='Skip sending email/Slack notifications after registration'
@@ -36,6 +49,11 @@ class Command(BaseCommand):
         dataset_type = options['dataset_type']
         ignore_extra_samples = options['ignore_extra_samples']
         mapping_file_path = options.get('mapping_file')
+        run_id = options.get('run_id')
+        family_guids = [f.strip() for f in (options.get('family_guids') or '').split(',') if f.strip()]
+        if run_id and not family_guids:
+            # Every sample of the project would be stamped with this run, re-dating families it did not load.
+            raise CommandError('--run-id needs --family-guids: the families loaded in that run')
 
         # Get the project
         try:
@@ -73,15 +91,17 @@ class Command(BaseCommand):
         
         with connections['clickhouse'].cursor() as cursor:
             # Escape table name with backticks since it contains forward slashes
+            family_condition = 'AND family_guid IN %s' if family_guids else ''
             cursor.execute(f"""
                 SELECT DISTINCT arrayJoin(calls.sampleId) as sample_id
                 FROM `{table_name}`
-                WHERE project_guid = %s
-            """, [project_guid])
+                WHERE project_guid = %s {family_condition}
+            """, [project_guid, *([tuple(family_guids)] if family_guids else [])])
             sample_ids = [row[0] for row in cursor.fetchall()]
 
         if not sample_ids:
-            raise CommandError('No samples found in ClickHouse for this project')
+            families = f' families {", ".join(family_guids)}' if family_guids else ''
+            raise CommandError(f'No samples found in ClickHouse for this project{families}')
 
         self.stdout.write(f'Found {len(sample_ids)} samples in ClickHouse: {", ".join(sorted(sample_ids))}')
 
@@ -145,12 +165,29 @@ class Command(BaseCommand):
             if (s['sample_id'], s['project_name']) in matched_tuples and not s['is_active']
         ]
         self.stdout.write(f'\nOf matched samples: {len(active_matched)} active, {len(inactive_matched)} inactive')
-        if active_matched:
+        if active_matched and run_id:
+            self.stdout.write(
+                f'  Samples registered from a run other than {run_id} get new Sample records '
+                f'(loaded today, data source {run_id}); the old ones are made inactive.'
+            )
+        elif active_matched:
             self.stdout.write(self.style.WARNING(
                 '  WARNING: All matched samples are already active. '
                 'match_and_update_search_samples will not report them as "updated" '
                 'because only inactive->active transitions count as updates.'
             ))
+
+        if not run_id:
+            # Without a run ID, Sample records are matched on sample ID alone. Once --run-id has been used a
+            # sample can have several records (one per run), and seqr would pick one of them arbitrarily,
+            # possibly reactivating an older run's record. Refuse that rather than guess.
+            sample_counts = Counter(s['sample_id'] for s in existing_samples)
+            repeated = sorted(sid for sid, n in sample_counts.items() if n > 1 and sid in sample_ids)
+            if repeated:
+                raise CommandError(
+                    f'Samples with Sample records from more than one run: {", ".join(repeated)}. '
+                    'Pass --run-id (and --family-guids) to register a load of them.'
+                )
 
         # Load mapping file if provided
         sample_id_to_individual_id_mapping = {}
@@ -163,8 +200,10 @@ class Command(BaseCommand):
             except Exception as e:
                 raise CommandError(f'Error loading mapping file: {e}')
 
-        # Prepare sample data
-        sample_data = {}
+        # Prepare sample data. With a run ID, Sample records match only if they came from the same run:
+        # samples of an earlier run are replaced by new ones (dated now), as check_for_new_samples_from_pipeline
+        # does, so re-registering the same run changes nothing.
+        sample_data = {'data_source': run_id} if run_id else {}
 
         # Match and update samples
         sample_project_tuples = [(sample_id, project.name) for sample_id in sample_ids]
@@ -200,13 +239,14 @@ class Command(BaseCommand):
             individual__family__project=project,
             sample_type=sample_type,
             dataset_type=dataset_type,
-        ).values('guid', 'sample_id', 'is_active', 'loaded_date',
+        ).values('guid', 'sample_id', 'is_active', 'loaded_date', 'data_source',
                  individual_id_value=F('individual__individual_id'))
         self.stdout.write(f'\nFinal Sample records for {sample_type}/{dataset_type}:')
         for s in final_samples:
             self.stdout.write(
                 f'  sample_id={s["sample_id"]}, individual={s["individual_id_value"]}, '
-                f'is_active={s["is_active"]}, loaded_date={s["loaded_date"]}, guid={s["guid"]}'
+                f'is_active={s["is_active"]}, loaded_date={s["loaded_date"]}, data_source={s["data_source"]}, '
+                f'guid={s["guid"]}'
             )
 
         # Send notification
