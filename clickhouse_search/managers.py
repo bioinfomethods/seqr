@@ -120,6 +120,20 @@ class SearchQuerySet(QuerySet):
                 seqr_pop_fields += [f"'{sub_fields['hom']}_{suffix}'" for suffix in suffixes]
         return seqr_pop_fields
 
+    @staticmethod
+    def _sum_seqr_pop(indices):
+        """Sum the given slots of the seqrPop tuple.
+
+        Shared by AnnotationsQuerySet (the per-assay total in results) and EntriesManager
+        (the callset ac / hh filter). Always an expression, even for a single slot, so it
+        can be passed to annotate().
+        """
+        # ClickHouse plus() is binary, so fold. Django's Func turns a str arg into F().
+        expression = F(f'seqrPop__{indices[0]}')
+        for i in indices[1:]:
+            expression = Plus(expression, f'seqrPop__{i}')
+        return expression
+
     def _format_gene_intervals(self, genes):
         return [
             {field: gene[f'{field}Grch{self.genome_version}'] for field in ['chrom', 'start', 'end']} for gene in genes.values()
@@ -182,14 +196,6 @@ class AnnotationsQuerySet(SearchQuerySet):
         seqr_pops.append(Tuple(*exprs))
         population_fields.append((name, NamedTupleField([(name, models.UInt32Field()) for name in subfield_names])))
         return index
-
-    @staticmethod
-    def _sum_seqr_pop(indices):
-        # ClickHouse plus() is binary, so fold. Django's Func turns a str arg into F().
-        expression = f'seqrPop__{indices[0]}'
-        for i in indices[1:]:
-            expression = Plus(expression, f'seqrPop__{i}')
-        return expression
 
     def _seqr_pop_expressions(self, index, subfield_name, per_sample_type):
         """Emit one expression per count column, plus their total when there are several.

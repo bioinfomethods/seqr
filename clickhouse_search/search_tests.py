@@ -914,6 +914,36 @@ class ClickhouseSearchTests(SearchTestHelper, ClickhouseSearchTestCase):
             annotations=annotations, pathogenicity={'clinvar': ['pathogenic', 'conflicting_p_lp', 'vus']},
         )
 
+    def test_callset_frequency_filter_variant_ids(self):
+        # The callset ac / hh cases of test_frequency_filter, compared by variant id only, so
+        # the filter itself is covered independently of every other field in the expected
+        # variants.
+        sv_callset_filter = {'sv_callset': {'af': 0.05}}
+        cases = [
+            ({'callset': {'ac': 7}, **sv_callset_filter}, [
+                MULTI_FAMILY_VARIANT, VARIANT4, GCNV_VARIANT2, GCNV_VARIANT3, GCNV_VARIANT4,
+                MITO_VARIANT1, MITO_VARIANT2, MITO_VARIANT3,
+            ]),
+            ({'callset': {'hh': 1}}, [
+                MULTI_FAMILY_VARIANT, VARIANT4, GCNV_VARIANT1, GCNV_VARIANT2, GCNV_VARIANT3, GCNV_VARIANT4,
+                MITO_VARIANT1, MITO_VARIANT2, MITO_VARIANT3,
+            ]),
+            ({'callset': {'ac': 7, 'hh': 0}, 'sv_callset': {'ac': 50}}, [
+                MULTI_FAMILY_VARIANT, GCNV_VARIANT3, MITO_VARIANT1, MITO_VARIANT2, MITO_VARIANT3,
+            ]),
+        ]
+        self.search_model.search['qualityFilter'] = None
+        self.search_model.search['inheritance']['mode'] = None
+        for freqs, expected_results in cases:
+            with self.subTest(freqs=freqs):
+                self.search_model.search['freqs'] = freqs
+                variants, total = query_variants(self.results_model, user=self.user, sort='xpos')
+                self.assertListEqual(
+                    [variant['variantId'] for variant in variants],
+                    [variant['variantId'] for variant in expected_results],
+                )
+                self.assertEqual(total, len(expected_results))
+
     def test_annotations_filter(self):
         self._assert_expected_search([VARIANT2], pathogenicity={'hgmd': ['hgmd_other']})
         self._assert_expected_search([], pathogenicity={'hgmd': ['disease_causing', 'likely_disease_causing']})
